@@ -60,9 +60,23 @@ def fetch(opener, url, timeout=20, max_bytes=None):
     return blob
 
 
-def warm_up(opener):
-    """The WAF 403s every path until the session has NANCY_TOKEN cookies."""
-    fetch(opener, PAGE, timeout=25)
+def warm_up(opener, tries=3):
+    """The WAF 403s every path until the session has NANCY_TOKEN cookies.
+
+    The portal itself is flaky (403 from the WAF, timeouts, refused
+    connections), so retry with backoff and return the last error, or None.
+    """
+    err = None
+    for i in range(tries):
+        try:
+            fetch(opener, PAGE, timeout=25)
+            return None
+        except Exception as e:
+            err = e
+            print(f"warm-up {i+1}/{tries} failed: {e}", file=sys.stderr)
+            if i < tries - 1:
+                time.sleep(15 * (i + 1))
+    return err
 
 
 def newest_segment_url(opener, stream_id):
@@ -175,7 +189,13 @@ def main():
         sys.exit("no cameras matched")
 
     opener = make_opener()
-    warm_up(opener)
+    err = warm_up(opener)
+    if err:
+        # Portal unreachable: nothing to sample this round. Skip it instead of
+        # failing the scheduled job; the gap shows up as a missing round.
+        log_err(f"portal down, round skipped: {err}")
+        print(f"::warning::portal unreachable, round skipped: {err}")
+        return
     t0 = time.time()
     rows = sample_round(cameras, opener)
     ok = sum(1 for r in rows if r["motion"] != "")
