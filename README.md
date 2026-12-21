@@ -11,7 +11,15 @@ motion energy (mean absolute difference between downscaled consecutive frames
 via ffmpeg). Rows go into a Cloudflare D1 database. After a few weeks an
 hour × weekday heatmap answers "which hour is safe to go out?".
 
-- `sampler.py` — the collector (Python stdlib + ffmpeg only)
+- `rust/` — the collector (`cctv-sampler`, one ~5 MB binary). It decodes segments
+  in-process with OpenH264; ffmpeg is only a fallback for the one camera whose
+  stream OpenH264 can't decode. Per camera it records `motion` (same scale as the
+  old ffmpeg filter), `occupancy` (% of the picture covered by vehicles vs a
+  per-camera empty-road background, the median of the last 6 h of rounds; empty
+  for the first 6 rounds) and `seq` (HLS sequence number; a stream that stopped
+  advancing is recorded as an error row, not as a sample).
+  `cargo build --release`, then `cctv-sampler --root DIR` (see `--help`).
+- `sampler.py` — the previous Python + ffmpeg collector (kept for reference)
 - `data/cameras_selected.csv` — the 17 monitored cameras (all public street cameras)
 - `.github/workflows/sample.yml` — the scheduled collector
 - `.github/workflows/probe.yml` — manual connectivity check
@@ -20,5 +28,10 @@ No personal data: no home locations, no secrets in the repo (the ingest key is
 a GitHub Secret). The portal is fetched politely — one playlist + one tiny
 probe per camera per round.
 
-Related pieces (not in this repo): a Cloudflare Worker that stores/query the
-samples, and a local systemd timer that also samples while a laptop is awake.
+CSV columns: `ts,camera_id,name,role,bytes,motion,frames,occupancy,seq`
+(the first seven are the old schema; `frames=-1` marks a failed or stale sample).
+
+Related pieces (not in this repo): a Cloudflare Worker that stores the samples in
+D1 and answers "is it jammed now?" / "when should I go?" (phone page, JSON API,
+Telegram push), and a launchd job on a Mac mini that runs the collector every
+10 minutes. The GitHub Actions workflow is disabled.

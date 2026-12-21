@@ -10,3 +10,5 @@
 !/data/samples_gha.csv
 !/.github
 !/.github/**
+!/rust
+/rust/target
