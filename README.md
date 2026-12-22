@@ -34,4 +34,4 @@ CSV columns: `ts,camera_id,name,role,bytes,motion,frames,occupancy,seq`
 Related pieces (not in this repo): a Cloudflare Worker that stores the samples in
 D1 and answers "is it jammed now?" / "when should I go?" (phone page, JSON API,
 Telegram push), and a launchd job on a Mac mini that runs the collector every
-10 minutes. The GitHub Actions workflow is disabled.
+15 minutes from 05:00 to 24:00 WIB. The GitHub Actions workflow is disabled.

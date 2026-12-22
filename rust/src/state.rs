@@ -6,9 +6,10 @@ use crate::decode::{H, W};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// 36 rounds x 10 min = 6 h. A vehicle has to stand on the same pixel for
+/// 24 rounds x 15 min = 6 h (sampling 05:00-24:00, so overnight the ring
+/// spans the gap). A vehicle has to stand on the same pixel for
 /// more than half of that before the median absorbs it into the background.
-const RING: usize = 36;
+const RING: usize = 24;
 const MIN_HISTORY: usize = 6;
 const MAGIC: &[u8; 4] = b"CCS1";
 /// Pixel counts as "covered" when it differs this much (0..255) from the
@@ -58,7 +59,7 @@ impl CamState {
         self.last_hash = Some(hash);
         self.frames.push(frame);
         if self.frames.len() > RING {
-            self.frames.remove(0);
+            self.frames.drain(..self.frames.len() - RING);
         }
     }
 
