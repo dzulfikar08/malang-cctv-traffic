@@ -11,13 +11,17 @@ motion energy (mean absolute difference between downscaled consecutive frames
 via ffmpeg). Rows go into a Cloudflare D1 database. After a few weeks an
 hour × weekday heatmap answers "which hour is safe to go out?".
 
-- `rust/` — the collector (`cctv-sampler`, one ~5 MB binary). It decodes segments
+- `rust/` — the collector (`cctv-sampler`, one ~33 MB binary). It decodes segments
   in-process with OpenH264; ffmpeg is only a fallback for the one camera whose
   stream OpenH264 can't decode. Per camera it records `motion` (same scale as the
-  old ffmpeg filter), `occupancy` (% of the picture covered by vehicles vs a
-  per-camera empty-road background, the median of the last 6 h of rounds; empty
-  for the first 6 rounds) and `seq` (HLS sequence number; a stream that stopped
+  old ffmpeg filter), `vehicles` and `occupancy` (cars, motorbikes, buses and
+  trucks found by YOLOX-S in one frame, run with tract; occupancy = % of the frame
+  covered by their boxes) and `seq` (HLS sequence number; a stream that stopped
   advancing is recorded as an error row, not as a sample).
+  The model is not in the repo: download
+  `https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_s.onnx`
+  (Apache-2.0, sha256 `c5c2d13e…998063`) to `ROOT/models/yolox_s.onnx` or set
+  `CCTV_MODEL`. Without it the collector records motion only.
   `cargo build --release`, then `cctv-sampler --root DIR` (see `--help`).
 - `sampler.py` — the previous Python + ffmpeg collector (kept for reference)
 - `data/cameras_selected.csv` — the 17 monitored cameras (all public street cameras)
@@ -28,7 +32,7 @@ No personal data: no home locations, no secrets in the repo (the ingest key is
 a GitHub Secret). The portal is fetched politely — one playlist + one tiny
 probe per camera per round.
 
-CSV columns: `ts,camera_id,name,role,bytes,motion,frames,occupancy,seq`
+CSV columns: `ts,camera_id,name,role,bytes,motion,frames,occupancy,seq,vehicles`
 (the first seven are the old schema; `frames=-1` marks a failed or stale sample).
 
 Related pieces (not in this repo): a Cloudflare Worker that stores the samples in

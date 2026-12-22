@@ -5,15 +5,16 @@
 //!   decode it in-process (OpenH264, no ffmpeg), and measure
 //!   - motion:    mean abs difference between consecutive 160x90 gray frames
 //!                (same definition as the old ffmpeg tblend/signalstats filter)
-//!   - occupancy: % of the picture that differs from this camera's empty-road
-//!                background (per-pixel median of recent rounds), i.e. how much
-//!                of the road is covered by vehicles, moving or standing
+//!   - vehicles:  cars/motorbikes/buses/trucks found by YOLOX-S in one frame
+//!   - occupancy: % of the picture (minus OSD bands) covered by those
+//!                vehicles' boxes, moving or standing
 //!   - seq:       HLS media sequence number of the segment, so a stream that
 //!                stopped advancing (stale video) is detected instead of
 //!                being recorded as a real sample.
 //! Then append CSV rows and POST them to INGEST_URL (Cloudflare Worker).
 
 mod decode;
+mod detect;
 mod portal;
 mod sps;
 mod state;
@@ -24,7 +25,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const CSV_HEADER: &str = "ts,camera_id,name,role,bytes,motion,frames,occupancy,seq";
+pub const CSV_HEADER: &str = "ts,camera_id,name,role,bytes,motion,frames,occupancy,seq,vehicles";
 
 struct Camera {
     id: String,
@@ -43,6 +44,7 @@ struct Row {
     frames: i64,
     occupancy: Option<f64>,
     seq: Option<u64>,
+    vehicles: Option<usize>,
     err: Option<String>,
     source: String,
 }
@@ -68,7 +70,7 @@ const USAGE: &str = "cctv-sampler [--root DIR] [--out CSV] [-r ROLE] [--live] [-
   --live            print a ranking, don't record or ingest
   --no-ingest       record the CSV but don't POST to INGEST_URL
   --source NAME     'source' sent to the worker (default: hostname)
-  --dump-frames DIR write each camera's middle frame + background as PGM
+  --dump-frames DIR write each camera's detector frame with boxes as PPM
   --file SEG.ts     offline: print motion/frames for local segment files
 Env: INGEST_URL, INGEST_KEY (optional).";
 
@@ -178,6 +180,7 @@ fn r3(v: f64) -> f64 {
 
 fn sample_camera(
     portal: &portal::Portal,
+    det: Option<&detect::Detector>,
     cam: &Camera,
     root: &Path,
     dump: Option<&Path>,
@@ -194,6 +197,7 @@ fn sample_camera(
         frames: -1,
         occupancy: None,
         seq: None,
+        vehicles: None,
         err: None,
         source: source.to_string(),
     };
@@ -208,16 +212,21 @@ fn sample_camera(
         let m = decode::measure(&seg)?;
         row.motion = Some(r3(m.motion));
         row.frames = m.pairs as i64;
-        row.occupancy = st.occupancy(&m.still).map(r3);
-        if let Some(dir) = dump {
-            let _ = fs::create_dir_all(dir);
-            let _ = decode::write_pgm(&dir.join(format!("{}.pgm", cam.id)), &m.still);
-            if let Some(bg) = st.background() {
-                let _ = decode::write_pgm(&dir.join(format!("{}_bg.pgm", cam.id)), &bg);
+        if let (Some(det), Some(rgb)) = (det, &m.rgb) {
+            match det.detect(rgb) {
+                Ok(d) => {
+                    row.vehicles = Some(d.vehicles);
+                    row.occupancy = Some(r3(d.coverage));
+                    if let Some(dir) = dump {
+                        let _ = fs::create_dir_all(dir);
+                        let _ = detect::write_ppm(&dir.join(format!("{}.ppm", cam.id)), rgb, &d.boxes);
+                    }
+                }
+                Err(e) => log_err(root, &format!("{} {}: {e}", cam.id, cam.name)),
             }
         }
         if record_state {
-            st.push(seq, state::hash(&seg), m.still);
+            st.set(seq, state::hash(&seg));
             st.save(root, &cam.id).map_err(|e| format!("state save: {e}"))?;
         }
         Ok(())
@@ -229,10 +238,25 @@ fn sample_camera(
         }
         row.motion = None;
         row.occupancy = None;
+        row.vehicles = None;
         row.frames = -1;
         row.err = Some(e.chars().take(200).collect());
     }
     row
+}
+
+/// YOLOX-S model: $CCTV_MODEL or ROOT/models/yolox_s.onnx. Without it the
+/// round still runs (motion only) and logs why.
+fn load_detector(root: &Path) -> Option<detect::Detector> {
+    let p = std::env::var_os("CCTV_MODEL").map(PathBuf::from).unwrap_or_else(|| root.join("models/yolox_s.onnx"));
+    match detect::Detector::load(&p) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            eprintln!("vehicle detector off: {e}");
+            log_err(root, &format!("vehicle detector off: {e}"));
+            None
+        }
+    }
 }
 
 fn opt<T: ToString>(v: &Option<T>) -> String {
@@ -273,6 +297,7 @@ fn append_csv(path: &Path, rows: &[Row]) -> std::io::Result<()> {
             r.frames.to_string(),
             opt(&r.occupancy),
             opt(&r.seq),
+            opt(&r.vehicles),
         ];
         buf.push_str(&fields.join(","));
         buf.push('\n');
@@ -300,20 +325,34 @@ fn show_live(rows: &[Row]) {
         return;
     }
     v.sort_by(|a, b| a.motion.partial_cmp(&b.motion).unwrap());
-    println!("\n{:<46} {:>7} {:>6}", "camera", "motion", "occ%");
+    println!("\n{:<46} {:>7} {:>6} {:>4}", "camera", "motion", "occ%", "veh");
     for r in v {
-        println!("{:<46} {:>7.2} {:>6}", r.name, r.motion.unwrap(), opt(&r.occupancy));
+        println!("{:<46} {:>7.2} {:>6} {:>4}", r.name, r.motion.unwrap(), opt(&r.occupancy), opt(&r.vehicles));
     }
 }
 
 fn main() {
     let a = parse_args();
 
+    let det = load_detector(&a.root);
     if !a.file.is_empty() {
         for p in &a.file {
             let seg = fs::read(p).unwrap_or_else(|e| die(&format!("{}: {e}", p.display())));
             match decode::measure(&seg) {
-                Ok(m) => println!("{} motion={:.3} frames={}", p.display(), m.motion, m.pairs),
+                Ok(m) => {
+                    let d = det.as_ref().zip(m.rgb.as_ref()).map(|(d, rgb)| d.detect(rgb));
+                    let veh = match &d {
+                        Some(Ok(d)) => format!(" vehicles={} occ={:.1}", d.vehicles, d.coverage),
+                        Some(Err(e)) => format!(" detect ERR {e}"),
+                        None => String::new(),
+                    };
+                    println!("{} motion={:.3} frames={}{veh}", p.display(), m.motion, m.pairs);
+                    if let (Some(dir), Some(Ok(d)), Some(rgb)) = (&a.dump, &d, &m.rgb) {
+                        let _ = fs::create_dir_all(dir);
+                        let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+                        let _ = detect::write_ppm(&dir.join(format!("{stem}.ppm")), rgb, &d.boxes);
+                    }
+                }
                 Err(e) => println!("{} ERR {e}", p.display()),
             }
         }
@@ -339,12 +378,13 @@ fn main() {
     let t0 = Instant::now();
     let mut rows = Vec::with_capacity(cams.len());
     for (i, cam) in cams.iter().enumerate() {
-        let row = sample_camera(&portal, cam, &root, a.dump.as_deref(), !a.live, &a.source);
+        let row = sample_camera(&portal, det.as_ref(), cam, &root, a.dump.as_deref(), !a.live, &a.source);
         match (&row.motion, &row.err) {
             (Some(m), _) => println!(
-                "  ok  {:<45} motion={m:6.2} occ={:>6} seq={} {} B",
+                "  ok  {:<45} motion={m:6.2} occ={:>6} veh={:>3} seq={} {} B",
                 cam.name,
                 opt(&row.occupancy),
+                opt(&row.vehicles),
                 opt(&row.seq),
                 opt(&row.bytes)
             ),

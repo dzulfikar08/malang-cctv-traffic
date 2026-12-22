@@ -3,7 +3,6 @@
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
 use crate::sps;
-use std::path::Path;
 
 pub const W: usize = 160;
 pub const H: usize = 90;
@@ -13,8 +12,8 @@ pub struct Measure {
     pub motion: f64,
     /// number of frame pairs (= decoded frames - 1), like ffmpeg's tblend count
     pub pairs: usize,
-    /// 160x90 gray middle frame, for the occupancy background model
-    pub still: Vec<u8>,
+    /// One color frame (detect::FW x FH RGB) for the vehicle detector.
+    pub rgb: Option<Vec<u8>>,
 }
 
 /// Extract the H.264 elementary stream (Annex B) from an MPEG-TS segment.
@@ -113,9 +112,13 @@ pub fn measure(ts: &[u8]) -> Result<Measure, String> {
     let mut errors = 0;
     let mut first_err = String::new();
     let mut full_range = None;
+    let mut rgb = None;
     let mut push = |yuv: &openh264::decoder::DecodedYUV| {
         let (w, h) = yuv.dimensions();
-        let (sy, _, _) = yuv.strides();
+        let (sy, su, sv) = yuv.strides();
+        if frames.len() <= RGB_AT {
+            rgb = to_rgb_half(yuv.y(), yuv.u(), yuv.v(), w, h, (sy, su, sv));
+        }
         frames.push(downscale(yuv.y(), w, h, sy));
     };
     for nal in openh264::nal_units(&es) {
@@ -148,8 +151,49 @@ pub fn measure(ts: &[u8]) -> Result<Measure, String> {
         let msg = format!("openh264 decoded {} frames, {errors} errors ({e})", frames.len());
         return measure_ffmpeg(ts).map_err(|fe| format!("{msg}; ffmpeg fallback: {fe}"));
     }
-    let range = if full_range == Some(true) { 1.0 } else { 255.0 / 219.0 };
-    Ok(metrics(frames, range))
+    let full = full_range == Some(true);
+    let range = if full { 1.0 } else { 255.0 / 219.0 };
+    let mut m = metrics(frames, range);
+    m.rgb = rgb.map(|mut px| {
+        if !full {
+            expand_range(&mut px);
+        }
+        px
+    });
+    Ok(m)
+}
+
+/// Frame index used for detection (about 1 s in at 15 fps, 0.5 s at 30).
+const RGB_AT: usize = 14;
+
+/// YUV 4:2:0 at exactly 2x the detector size -> detector-size RGB, sampling
+/// luma at even pixels and chroma at its native resolution (BT.601).
+/// Returns None for other resolutions.
+fn to_rgb_half(y: &[u8], u: &[u8], v: &[u8], w: usize, h: usize, (sy, su, sv): (usize, usize, usize)) -> Option<Vec<u8>> {
+    use crate::detect::{FH, FW};
+    if w != FW * 2 || h != FH * 2 {
+        return None;
+    }
+    let mut out = vec![0u8; FW * FH * 3];
+    for oy in 0..FH {
+        for ox in 0..FW {
+            let l = y[2 * oy * sy + 2 * ox] as f32;
+            let cb = u[oy * su + ox] as f32 - 128.0;
+            let cr = v[oy * sv + ox] as f32 - 128.0;
+            let p = (oy * FW + ox) * 3;
+            out[p] = (l + 1.402 * cr).clamp(0.0, 255.0) as u8;
+            out[p + 1] = (l - 0.344 * cb - 0.714 * cr).clamp(0.0, 255.0) as u8;
+            out[p + 2] = (l + 1.772 * cb).clamp(0.0, 255.0) as u8;
+        }
+    }
+    Some(out)
+}
+
+/// Limited-range (16..235) to full-range RGB, approximately.
+fn expand_range(px: &mut [u8]) {
+    for c in px {
+        *c = ((*c as f32 - 16.0) * (255.0 / 219.0)).clamp(0.0, 255.0) as u8;
+    }
 }
 
 /// Fallback for the rare stream OpenH264 can't decode (one Main-profile camera
@@ -177,10 +221,37 @@ fn measure_ffmpeg(ts: &[u8]) -> Result<Measure, String> {
     if frames.len() < 2 {
         return Err(format!("decoded {} frames", frames.len()));
     }
-    Ok(metrics(frames, 1.0))
+    let mut m = metrics(frames, 1.0);
+    m.rgb = ffmpeg_rgb(ts).ok();
+    Ok(m)
 }
 
-fn metrics(mut frames: Vec<Vec<u8>>, range: f64) -> Measure {
+/// One detector-size RGB frame (index RGB_AT) via ffmpeg, for the fallback path.
+fn ffmpeg_rgb(ts: &[u8]) -> Result<Vec<u8>, String> {
+    use crate::detect::{FH, FW};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(std::env::var("FFMPEG").unwrap_or_else(|_| "ffmpeg".into()))
+        .args(["-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-vf"])
+        .arg(format!("select=gte(n\\,{RGB_AT}),scale={FW}:{FH}"))
+        .args(["-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut stdin = child.stdin.take().unwrap();
+    let input = ts.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let _ = writer.join();
+    if out.stdout.len() != FW * FH * 3 {
+        return Err(format!("ffmpeg rgb: {} bytes", out.stdout.len()));
+    }
+    Ok(out.stdout)
+}
+
+fn metrics(frames: Vec<Vec<u8>>, range: f64) -> Measure {
     let mut total = 0u64;
     for pair in frames.windows(2) {
         total += pair[0].iter().zip(&pair[1]).map(|(a, b)| a.abs_diff(*b) as u64).sum::<u64>();
@@ -189,12 +260,5 @@ fn metrics(mut frames: Vec<Vec<u8>>, range: f64) -> Measure {
     // ffmpeg's format=gray stretched limited-range luma (16..235) to 0..255;
     // `range` keeps motion on the same scale as the ffmpeg-era data.
     let motion = range * total as f64 / (pairs * W * H) as f64;
-    let mid = frames.len() / 2;
-    Measure { motion, pairs, still: frames.swap_remove(mid) }
-}
-
-pub fn write_pgm(path: &Path, px: &[u8]) -> std::io::Result<()> {
-    let mut v = format!("P5\n{W} {H}\n255\n").into_bytes();
-    v.extend_from_slice(px);
-    std::fs::write(path, v)
+    Measure { motion, pairs, rgb: None }
 }
